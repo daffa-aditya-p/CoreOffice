@@ -119,15 +119,15 @@ jobs:
 
           # The upstream AArch64 gbuild profile must not inherit the ARM32-only
           # fallback: it makes CrashZone counters volatile instead of atomic.
-          PLATFORM_MK="solenv/gbuild/platform/ANDROID_AARCH64_GCC.mk"
+          PLATFORM_MK="../../solenv/gbuild/platform/ANDROID_AARCH64_GCC.mk"
           if grep -Eq 'gb_CPUDEFS.*-DARM32' "${PLATFORM_MK}"; then
             echo "ANDROID_AARCH64_GCC.mk must not define ARM32" >&2
             exit 1
           fi
           CXX="${TOOLCHAIN}/aarch64-linux-android21-clang++"
           test -x "${CXX}"
-          "${CXX}" -std=c++17 -DANDROID -I include -Wall -Wextra -Werror \
-            -c tools/rust-android-probe/tests/crashzone_arm64_compile.cpp \
+          "${CXX}" -std=c++17 -DANDROID -I ../../include -Wall -Wextra -Werror \
+            -c tests/crashzone_arm64_compile.cpp \
             -o "${RUNNER_TEMP}/crashzone_arm64_compile.o"
           test -s "${RUNNER_TEMP}/crashzone_arm64_compile.o"
 
