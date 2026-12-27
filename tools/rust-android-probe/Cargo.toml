@@ -1,0 +1,17 @@
+[package]
+name = "coreoffice-rust-android-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "coreoffice_rust_probe"
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "unwind"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
