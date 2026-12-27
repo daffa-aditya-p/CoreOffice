@@ -2,6 +2,9 @@ name: lo-android-build
 
 "on":
   workflow_dispatch:
+  push:
+    branches: ["coreoffice/lo-android-build"]
+    paths: [".github/workflows/lo-android-build.yml"]
 
 permissions:
   contents: read
