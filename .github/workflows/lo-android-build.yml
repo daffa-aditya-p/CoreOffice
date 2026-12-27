@@ -44,7 +44,7 @@ jobs:
             libdbus-1-dev libglib2.0-dev libgtk-3-dev \
             libnss3-dev libcurl4-openssl-dev libssl-dev \
             nasm yasm zip unzip ccache ant junit4 \
-            libcppunit-dev libxml2-utils xsltproc gettext
+            libcppunit-dev libxml2-utils xsltproc gettext libarchive-zip-perl
           df -h /; free -h
 
       - name: Download Android NDK and SDK cmdline tools
@@ -64,6 +64,7 @@ jobs:
       - name: Configure LibreOffice Android aarch64
         run: |
           export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+          set -o pipefail
           ./autogen.sh \
             --with-distro=LibreOfficeAndroidAarch64 \
             --with-android-sdk="$RUNNER_TEMP/android-sdk" \
