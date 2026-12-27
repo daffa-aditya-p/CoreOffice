@@ -72,6 +72,10 @@ No framework is considered accepted until a spike proves all of the following on
 - touch, stylus, mouse, keyboard shortcuts, landscape tablet and multi-window layout;
 - no UI-thread blocking, ANR, leaked Activity references, or native crashes.
 
+## AArch64 platform correctness
+
+The upstream `solenv/gbuild/platform/ANDROID_AARCH64_GCC.mk` had the same `-DARM32` define as the 32-bit ARM profile. `include/comphelper/crashzone.hxx` uses `ARM32` to select a `volatile` fallback when `__ARM_PCS_VFP` is absent. On AArch64 this bypasses its lock-free `std::atomic` implementation. The CoreOffice feature branch removes the incorrect `ARM32` define and adds a compile-only test that checks the actual header selects the atomic counter type under the NDK AArch64 compiler. This is a narrow platform-configuration correction, not a change to the document engine's algorithms.
+
 ## Engine feature registration
 
 The current Android app generates native-code.cxx with these groups:

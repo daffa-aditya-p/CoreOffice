@@ -8,7 +8,7 @@
 #
 
 # please make generic modifications to unxgcc.mk or android.mk
-gb_CPUDEFS += -DARM32
+# AArch64 uses the native lock-free atomic path; do not apply the ARM32 fallback.
 gb_COMPILEROPTFLAGS := -Os
 
 include $(GBUILDDIR)/platform/unxgcc.mk

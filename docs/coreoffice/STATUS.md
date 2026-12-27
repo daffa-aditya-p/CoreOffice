@@ -66,9 +66,9 @@ No credentials were passed to any of these repositories or installers.
 
 | Check | Status |
 |---|---|
-| Source-tree and Android integration audit | Done by GitHub source inspection |
+| Source-tree and Android integration audit | Done by GitHub source inspection; AArch64 `CrashZone` macro regression fixed, compile gate pending CI |
 | Rust Anything/Ponytail/Caveman/Karpathy source review | Done; not installed into ChatGPT host |
-| Rust host unit tests | Pending CI |
+| Rust host unit tests | Passed: 6/6 in CI run 52078905260 |
 | Rust aarch64-linux-android shared-library build | Pending CI |
 | ELF architecture and glibc dependency inspection | Pending CI |
 | LibreOffice Android baseline build | Not run |
