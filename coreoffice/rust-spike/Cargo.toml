@@ -1,0 +1,17 @@
+[package]
+name = "coreoffice-spike"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "coreoffice_spike"
+crate-type = ["cdylib"]
+
+# NOTE panic=abort: for Android cdylib shipped via JNI/FFI, unwinding across
+# the C ABI boundary is UB. panic="abort" avoids needing libunwind personality
+# handling across the boundary and shrinks the .so. Trade-off: a Rust panic
+# aborts the whole app process instead of being catchable with catch_unwind.
+# For CoreOffice, keep panic=abort for release cdylib and validate inputs at
+# the FFI boundary; revisit if a catch_unwind FFI guard layer is added.
+[profile.release]
+panic = "abort"
