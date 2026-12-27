@@ -1,8 +1,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use core::slice;
 use core::str;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub const ABI_VERSION: u32 = 1;
 
@@ -78,9 +78,7 @@ mod tests {
     fn rejects_invalid_utf8() {
         let input = [0xF0_u8, 0x28, 0x8C, 0x28];
         // SAFETY: input.as_ptr() refers to input.len() readable bytes.
-        let status = unsafe {
-            coreoffice_rust_probe_validate_utf8(input.as_ptr(), input.len())
-        };
+        let status = unsafe { coreoffice_rust_probe_validate_utf8(input.as_ptr(), input.len()) };
         assert_eq!(status, COREOFFICE_RUST_PROBE_INVALID_UTF8);
     }
 
