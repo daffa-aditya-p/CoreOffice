@@ -1,6 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use core::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use core::slice;
 use core::str;
 
@@ -32,10 +32,7 @@ pub extern "C" fn coreoffice_rust_probe_abi_version() -> u32 {
 /// duration of the call. A null pointer is accepted only when len == 0.
 /// The caller retains ownership; this function never stores the pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn coreoffice_rust_probe_validate_utf8(
-    data: *const u8,
-    len: usize,
-) -> i32 {
+pub unsafe extern "C" fn coreoffice_rust_probe_validate_utf8(data: *const u8, len: usize) -> i32 {
     ffi_guard(|| {
         if data.is_null() {
             return if len == 0 {
@@ -73,9 +70,7 @@ mod tests {
     fn accepts_valid_utf8() {
         let input = "CoreOffice — 日本語 — 📄".as_bytes();
         // SAFETY: input.as_ptr() refers to input.len() readable bytes.
-        let status = unsafe {
-            coreoffice_rust_probe_validate_utf8(input.as_ptr(), input.len())
-        };
+        let status = unsafe { coreoffice_rust_probe_validate_utf8(input.as_ptr(), input.len()) };
         assert_eq!(status, COREOFFICE_RUST_PROBE_OK);
     }
 
@@ -92,13 +87,9 @@ mod tests {
     #[test]
     fn handles_null_pointer_contract() {
         // SAFETY: null is explicitly allowed for an empty span.
-        let empty_status = unsafe {
-            coreoffice_rust_probe_validate_utf8(core::ptr::null(), 0)
-        };
+        let empty_status = unsafe { coreoffice_rust_probe_validate_utf8(core::ptr::null(), 0) };
         // SAFETY: null with a non-zero length is rejected before dereferencing.
-        let invalid_status = unsafe {
-            coreoffice_rust_probe_validate_utf8(core::ptr::null(), 1)
-        };
+        let invalid_status = unsafe { coreoffice_rust_probe_validate_utf8(core::ptr::null(), 1) };
 
         assert_eq!(empty_status, COREOFFICE_RUST_PROBE_OK);
         assert_eq!(invalid_status, COREOFFICE_RUST_PROBE_NULL_POINTER);

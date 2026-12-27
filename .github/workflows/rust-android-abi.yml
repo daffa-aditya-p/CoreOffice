@@ -90,7 +90,7 @@ jobs:
           test -s "${LIBRARY}"
 
           ELF_HEADER="$("${READELF}" --file-header "${LIBRARY}")"
-          printf '%s\\n' "${ELF_HEADER}"
+          printf '%s\n' "${ELF_HEADER}"
           grep -q 'ELF64' <<< "${ELF_HEADER}"
           grep -q 'AArch64' <<< "${ELF_HEADER}"
 
