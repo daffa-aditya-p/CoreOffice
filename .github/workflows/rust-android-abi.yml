@@ -35,8 +35,14 @@ jobs:
           git config remote.origin.partialclonefilter blob:none
           git -c protocol.version=2 fetch --depth=1 --filter=blob:none origin "${COMMIT_SHA}"
           git sparse-checkout init --cone
-          git sparse-checkout set tools/rust-android-probe include solenv/gbuild/platform
+          git sparse-checkout set tools/rust-android-probe
           git checkout --detach FETCH_HEAD
+          git sparse-checkout add tools/rust-android-probe/tests include solenv/gbuild/platform
+          git read-tree -mu HEAD
+          git sparse-checkout list
+          test -f tools/rust-android-probe/tests/crashzone_arm64_compile.cpp
+          test -f solenv/gbuild/platform/ANDROID_AARCH64_GCC.mk
+          test -f include/comphelper/crashzone.hxx
           git status --short
 
       - name: Audit runner
