@@ -1,0 +1,95 @@
+# CoreOffice — Rust -> Android cdylib spike
+# Purpose: prove Rust cdylib cross-compiles for aarch64-linux-android on a
+# free GitHub-hosted runner. No paid / larger runners.
+# Crate: coreoffice/rust-spike/
+name: rust-android-spike
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: ["coreoffice/rust-spike"]
+    paths:
+      - "coreoffice/rust-spike/**"
+      - ".github/workflows/rust-android-spike.yml"
+
+permissions:
+  contents: read
+
+env:
+  # Pinned to match local spike (2026-12-27): rustc 1.101.0 (4fe83d837 2026-12-22)
+  RUST_VERSION: "1.101.0"
+  # NDK r27d: current r27 LTS line, clang-based, supports API 21+ 64-bit.
+  # Zip verified 2026-12-27: android-ndk-r27d-linux.zip, 663,956,036 bytes.
+  # r27 (not r28/r29) chosen for stability / wide LibreOffice-era toolchain
+  # compatibility; bump only with a recorded reason + green spike run.
+  NDK_VERSION: "r27d"
+  ANDROID_API: "21"
+  TARGET: "aarch64-linux-android"
+  CRATE_DIR: "coreoffice/rust-spike"
+
+jobs:
+  rust-android-spike:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.2.2
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Install pinned Android NDK (official Google zip)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Alternative considered: nttld/setup-ndk / sdkmanager "ndk;27.3.13750724".
+          # Direct official zip avoids a third-party action and sdkmanager/Java setup.
+          curl --proto '=https' --tlsv1.2 -sSfL \
+            "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" \
+            -o /tmp/ndk.zip
+          ls -lh /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d "$HOME/android-ndk"
+          echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+          "$HOME/android-ndk/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+
+      - name: Build cdylib for aarch64-linux-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+          cargo build --manifest-path "$CRATE_DIR/Cargo.toml" \
+            --target "$TARGET" --release --verbose
+
+      - name: Inspect .so (file / readelf / symbols)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="$CRATE_DIR/target/$TARGET/release/libcoreoffice_spike.so"
+          ls -lh "$SO"
+          file "$SO"
+          # Expect: ELF 64-bit LSB shared object, ARM aarch64, dynamically linked
+          readelf -h "$SO"
+          readelf -d "$SO"
+          # Expect NEEDED: libdl.so, liblog.so, libm.so, libc.so (bionic)
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D "$SO" \
+            | grep coreoffice_spike_add
+
+      - name: Upload .so artifact
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: libcoreoffice_spike-aarch64-linux-android
+          path: coreoffice/rust-spike/target/aarch64-linux-android/release/libcoreoffice_spike.so
+          if-no-files-found: error
+          retention-days: 14
+
