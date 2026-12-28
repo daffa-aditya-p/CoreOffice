@@ -22,10 +22,10 @@ Disiapkan 2026-12-28 pagi, belum di-commit/push ke repo mana pun.
 - Clippy tidak terpasang di toolchain VM ini, jadi belum dijalankan.
 
 ## Yang belum terbukti
-- Belum cross-compile ke `aarch64-linux-android` (butuh NDK di Actions),
-  belum menyentuh `liblo-native-code.so` asli, belum ada Activity/JNI,
-  belum ada callback (`registerCallback` masih slot opaque — signature
-  callback harus diverifikasi dari `LibreOfficeKitTypes.h` sebelum dipakai).
+- Callback `registerCallback` dokumen sudah diimplementasikan lokal
+  (2026-12-28 malam, lihat `app/README.md`): signature/enum diverifikasi
+  dari header di 65046a9, invalidation memicu repaint via polling
+  sequence 100 ms. Belum di-commit/push, belum terbukti di device.
 
 ## Langkah berikutnya setelah commit
 1. Workflow Actions kecil: cross-compile crate ini + `cargo test` host,
