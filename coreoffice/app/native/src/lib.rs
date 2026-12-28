@@ -17,16 +17,19 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use coreoffice_lok::{Document, LokError, Office};
+use coreoffice_lok::{CallbackState, Document, LokError, Office};
 
 // ------------------------------------------------------------------ engine
 
 /// What the LOK thread needs from an engine. Real impl wraps LOK;
 /// tests substitute a fake, so dispatch/error logic runs on host.
 trait Engine: Send {
-    fn open(&mut self, url: &str) -> Result<i64, String>;
+    /// Returns the handle plus the callback state registered on the
+    /// document, so callers can poll invalidations without going
+    /// through the LOK thread.
+    fn open(&mut self, url: &str) -> Result<(i64, CallbackState), String>;
     fn paint_tile(
         &mut self,
         doc: i64,
@@ -77,13 +80,21 @@ impl LokEngine {
 }
 
 impl Engine for LokEngine {
-    fn open(&mut self, url: &str) -> Result<i64, String> {
-        let doc = self.office.load(url).map_err(err)?;
+    fn open(&mut self, url: &str) -> Result<(i64, CallbackState), String> {
+        let mut doc = self.office.load(url).map_err(err)?;
+        // Register before initializeForRendering so its invalidations
+        // are captured. A too-old engine without registerCallback
+        // degrades to manual repaint (sequence never moves) instead
+        // of failing the open; the log line makes that visible.
+        let state = CallbackState::new();
+        if let Err(e) = doc.register_callback(state.clone()) {
+            eprintln!("coreoffice: registerCallback unavailable ({e}); manual repaint only");
+        }
         doc.initialize_for_rendering("").map_err(err)?;
         self.next_id += 1;
         let id = self.next_id;
         self.docs.insert(id, doc);
-        Ok(id)
+        Ok((id, state))
     }
     fn paint_tile(&mut self, doc: i64, w: i32, h: i32, x: i32, y: i32, tw: i32, th: i32) -> Result<Vec<u8>, String> {
         self.doc(doc)?.paint_tile(w, h, x, y, tw, th).map_err(err)
@@ -112,7 +123,7 @@ impl Engine for LokEngine {
 // ------------------------------------------------------------- LOK thread
 
 enum Command {
-    Open { url: String, reply: SyncSender<Result<i64, String>> },
+    Open { url: String, reply: SyncSender<Result<(i64, CallbackState), String>> },
     PaintTile { doc: i64, w: i32, h: i32, x: i32, y: i32, tw: i32, th: i32, reply: SyncSender<Result<Vec<u8>, String>> },
     DocSize { doc: i64, reply: SyncSender<Result<(i64, i64), String>> },
     PostKey { doc: i64, kind: i32, ch: i32, key: i32, reply: SyncSender<Result<(), String>> },
@@ -129,6 +140,13 @@ enum Command {
 #[derive(Clone)]
 struct LokThread {
     tx: Sender<Command>,
+    /// Per-document callback states, shared with the JNI pollers.
+    /// Polling reads atomics through this registry and never queues
+    /// behind paintTile on the LOK thread — that is the whole point
+    /// of the polling design (a JNI upcall from the engine thread
+    /// would need JVM attach + a global ref + posting to the UI
+    /// looper, for the same repaint a 100 ms poll already delivers).
+    callbacks: Arc<Mutex<HashMap<i64, CallbackState>>>,
 }
 
 impl LokThread {
@@ -166,7 +184,7 @@ impl LokThread {
                 }
             })
             .expect("spawn LOK thread");
-        LokThread { tx }
+        LokThread { tx, callbacks: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     fn call<T>(&self, make: impl FnOnce(SyncSender<Result<T, String>>) -> Command) -> Result<T, String> {
@@ -176,7 +194,23 @@ impl LokThread {
     }
 
     fn open(&self, url: String) -> Result<i64, String> {
-        self.call(|reply| Command::Open { url, reply })
+        let (id, state) = self.call(|reply| Command::Open { url, reply })?;
+        if let Ok(mut map) = self.callbacks.lock() {
+            map.insert(id, state);
+        }
+        Ok(id)
+    }
+    /// Current repaint sequence for `doc`, or None if unknown/closed.
+    /// Atomic read; does not touch the LOK thread.
+    fn repaint_seq(&self, doc: i64) -> Option<u64> {
+        self.callbacks.lock().ok()?.get(&doc).map(|s| s.repaint_seq())
+    }
+    fn last_state_changed(&self, doc: i64) -> Option<String> {
+        self.callbacks
+            .lock()
+            .ok()?
+            .get(&doc)
+            .and_then(|s| s.snapshot().last_state_changed)
     }
     fn paint_tile(&self, doc: i64, w: i32, h: i32, x: i32, y: i32, tw: i32, th: i32) -> Result<Vec<u8>, String> {
         self.call(|reply| Command::PaintTile { doc, w, h, x, y, tw, th, reply })
@@ -197,12 +231,19 @@ impl LokThread {
         self.call(|reply| Command::SaveAs { doc, url, format, reply })
     }
     fn close(&self, doc: i64) -> Result<(), String> {
-        self.call(|reply| Command::Close { doc, reply })
+        self.call(|reply| Command::Close { doc, reply })?;
+        if let Ok(mut map) = self.callbacks.lock() {
+            map.remove(&doc);
+        }
+        Ok(())
     }
     fn shutdown(&self) {
         let (reply_tx, reply_rx) = sync_channel(1);
         if self.tx.send(Command::Shutdown { reply: reply_tx }).is_ok() {
             let _ = reply_rx.recv();
+        }
+        if let Ok(mut map) = self.callbacks.lock() {
+            map.clear();
         }
     }
 }
@@ -551,6 +592,38 @@ pub extern "C" fn Java_org_coreoffice_CoreOfficeNative_nativeDestroy(
     }
 }
 
+/// Repaint sequence for `doc` (-1 if unknown/closed). Kotlin polls
+/// this and repaints when it changes. Unlike every other export this
+/// does NOT round-trip the LOK thread — it is one atomic load — so
+/// calling it from the UI thread is safe and cheap.
+#[no_mangle]
+pub extern "C" fn Java_org_coreoffice_CoreOfficeNative_nativeRepaintSeq(
+    _env: JNIEnv,
+    _this: JObject,
+    doc: i64,
+) -> i64 {
+    match lok() {
+        Ok(thread) => thread.repaint_seq(doc).map(|s| s as i64).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+/// Last STATE_CHANGED payload for `doc` (e.g. ".uno:Bold=true"), or
+/// null if none yet / unknown document.
+#[no_mangle]
+pub extern "C" fn Java_org_coreoffice_CoreOfficeNative_nativeLastStateChanged(
+    env: JNIEnv,
+    _this: JObject,
+    doc: i64,
+) -> JString {
+    let payload = lok().ok().and_then(|t| t.last_state_changed(doc));
+    match payload {
+        // SAFETY: env from the JVM native call.
+        Some(p) => unsafe { jni::new_string(env, &p) },
+        None => std::ptr::null_mut(),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn Java_org_coreoffice_CoreOfficeNative_nativeLastError(
     env: JNIEnv,
@@ -563,10 +636,12 @@ pub extern "C" fn Java_org_coreoffice_CoreOfficeNative_nativeLastError(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use coreoffice_lok::{LOK_CALLBACK_INVALIDATE_TILES, LOK_CALLBACK_STATE_CHANGED};
 
     #[derive(Default)]
     struct FakeEngine {
         docs: HashMap<i64, String>,
+        states: HashMap<i64, CallbackState>,
         next: i64,
         keys: usize,
         uno: Vec<String>,
@@ -574,13 +649,15 @@ mod tests {
     }
 
     impl Engine for FakeEngine {
-        fn open(&mut self, url: &str) -> Result<i64, String> {
+        fn open(&mut self, url: &str) -> Result<(i64, CallbackState), String> {
             if url.contains("missing") {
                 return Err("fake load error".into());
             }
             self.next += 1;
             self.docs.insert(self.next, url.to_string());
-            Ok(self.next)
+            let state = CallbackState::new();
+            self.states.insert(self.next, state.clone());
+            Ok((self.next, state))
         }
         fn paint_tile(&mut self, doc: i64, w: i32, h: i32, _: i32, _: i32, _: i32, _: i32) -> Result<Vec<u8>, String> {
             if !self.docs.contains_key(&doc) {
@@ -594,6 +671,10 @@ mod tests {
         fn post_key(&mut self, doc: i64, _: i32, _: i32, _: i32) -> Result<(), String> {
             if !self.docs.contains_key(&doc) { return Err("no doc".into()); }
             self.keys += 1;
+            // Engine invalidates tiles after a keystroke.
+            if let Some(state) = self.states.get(&doc) {
+                state.handle(LOK_CALLBACK_INVALIDATE_TILES, Some("EMPTY"));
+            }
             Ok(())
         }
         fn post_mouse(&mut self, doc: i64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32) -> Result<(), String> {
@@ -602,6 +683,12 @@ mod tests {
         fn post_uno(&mut self, doc: i64, command: &str, _: &str) -> Result<(), String> {
             if !self.docs.contains_key(&doc) { return Err("no doc".into()); }
             self.uno.push(command.to_string());
+            if let Some(state) = self.states.get(&doc) {
+                state.handle(
+                    LOK_CALLBACK_STATE_CHANGED,
+                    Some(&format!("{command}=true")),
+                );
+            }
             Ok(())
         }
         fn save_as(&mut self, doc: i64, url: &str, _: &str) -> Result<(), String> {
@@ -610,6 +697,7 @@ mod tests {
             Ok(())
         }
         fn close(&mut self, doc: i64) -> Result<(), String> {
+            self.states.remove(&doc);
             self.docs.remove(&doc).map(|_| ()).ok_or_else(|| "no doc".into())
         }
     }
@@ -645,9 +733,9 @@ mod tests {
         struct ThreadCheck(Arc<Mutex<Vec<std::thread::ThreadId>>>);
         use std::sync::Arc;
         impl Engine for ThreadCheck {
-            fn open(&mut self, _: &str) -> Result<i64, String> {
+            fn open(&mut self, _: &str) -> Result<(i64, CallbackState), String> {
                 self.0.lock().unwrap().push(std::thread::current().id());
-                Ok(1)
+                Ok((1, CallbackState::new()))
             }
             fn paint_tile(&mut self, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32) -> Result<Vec<u8>, String> {
                 self.0.lock().unwrap().push(std::thread::current().id());
@@ -669,6 +757,28 @@ mod tests {
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], ids[1], "all LOK calls on the same thread");
         assert_ne!(ids[0], std::thread::current().id(), "not the caller thread");
+    }
+
+    #[test]
+    fn invalidation_polling_sees_engine_callbacks() {
+        let thread = LokThread::spawn(FakeEngine::default());
+        assert_eq!(thread.repaint_seq(42), None, "unknown doc");
+        let doc = thread.open("file:///tmp/a.odt".into()).unwrap();
+        assert_eq!(thread.repaint_seq(doc), Some(0));
+        assert_eq!(thread.last_state_changed(doc), None);
+        // Keystroke -> engine INVALIDATE_TILES -> poll sees it move.
+        thread.post_key(doc, 0, 'x' as i32, 0).unwrap();
+        assert_eq!(thread.repaint_seq(doc), Some(1));
+        // Bold -> STATE_CHANGED payload is pollable too.
+        thread.post_uno(doc, ".uno:Bold".into(), "".into()).unwrap();
+        assert_eq!(
+            thread.last_state_changed(doc).as_deref(),
+            Some(".uno:Bold=true")
+        );
+        assert_eq!(thread.repaint_seq(doc), Some(1), "state change alone does not repaint");
+        thread.close(doc).unwrap();
+        assert_eq!(thread.repaint_seq(doc), None, "closed doc unregistered");
+        thread.shutdown();
     }
 
     #[test]
