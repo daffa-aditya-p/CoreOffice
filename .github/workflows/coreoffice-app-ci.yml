@@ -1,0 +1,142 @@
+name: coreoffice-app-ci
+
+"on":
+  workflow_dispatch:
+  push:
+    branches: ["coreoffice/m2-lok"]
+    paths:
+      - "coreoffice/app/**"
+      - "coreoffice/lok/**"
+      - ".github/workflows/coreoffice-app-ci.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RUST_VERSION: "1.101.0"
+  NDK_VERSION: "r27d"
+  TARGET: "aarch64-linux-android"
+  ENGINE_RUN_ID: "52084138622"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 1
+          sparse-checkout: coreoffice
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add "$TARGET"
+          rustc --version
+
+      - name: Host tests (lok + native bridge)
+        run: |
+          set -o pipefail
+          cargo test --manifest-path coreoffice/lok/Cargo.toml
+          cargo test --manifest-path coreoffice/app/native/Cargo.toml
+
+      - name: Download Android NDK
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o ndk.zip "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q ndk.zip
+
+      - name: Cross-compile Rust bridge
+        run: |
+          set -o pipefail
+          NDK_BIN="$RUNNER_TEMP/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
+          cargo build --release --target "$TARGET" \
+            --manifest-path coreoffice/app/native/Cargo.toml
+          SO="coreoffice/app/native/target/$TARGET/release/libcoreoffice_native.so"
+          file "$SO"
+          "$NDK_BIN/llvm-nm" -D "$SO" | grep Java_org_coreoffice
+          mkdir -p coreoffice/app/android/app/src/main/jniLibs/arm64-v8a
+          cp "$SO" coreoffice/app/android/app/src/main/jniLibs/arm64-v8a/
+          cp "$RUNNER_TEMP/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            coreoffice/app/android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Download engine artifact from the verified build
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: lo-android-build-output
+          run-id: ${{ env.ENGINE_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: engine-artifact
+
+      - name: Place engine libs and assets
+        run: |
+          set -o pipefail
+          ls -lh engine-artifact/
+          JNI=coreoffice/app/android/app/src/main/jniLibs/arm64-v8a
+          # Upstream viewer APK carries every engine .so (NSS, sqlite,
+          # c++_shared) plus the install assets (program/, share/).
+          # Reuse both; strip the engine for APK size.
+          mkdir -p upstream-apk
+          cd upstream-apk && unzip -q ../engine-artifact/LibreOfficeViewer-strippedUI-debug.apk && cd ..
+          cp upstream-apk/lib/arm64-v8a/*.so "$JNI/"
+          NDK_BIN="$RUNNER_TEMP/android-ndk-${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDK_BIN/llvm-strip" "$JNI/liblo-native-code.so"
+          file "$JNI/liblo-native-code.so"
+          mkdir -p coreoffice/app/android/app/src/main/assets/engine
+          cp -r upstream-apk/assets/program upstream-apk/assets/share \
+            coreoffice/app/android/app/src/main/assets/engine/
+          ls -lh "$JNI/"
+
+      - name: Set up JDK 17 and Android SDK
+        uses: actions/setup-java@v4.7.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install SDK platform 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Build debug APK
+        working-directory: coreoffice/app/android
+        run: |
+          set -o pipefail
+          # No wrapper jar in repo yet; use the runner's Gradle if present,
+          # else download the pinned distribution.
+          if command -v gradle > /dev/null; then
+            gradle --version
+            gradle assembleDebug --stacktrace
+          else
+            cd "$RUNNER_TEMP"
+            curl -fsSL -o gradle.zip https://services.gradle.org/distributions/gradle-9.1.0-bin.zip
+            unzip -q gradle.zip
+            cd "$GITHUB_WORKSPACE/coreoffice/app/android"
+            "$RUNNER_TEMP/gradle-9.1.0/bin/gradle" assembleDebug --stacktrace
+          fi
+
+      - name: Verify APK contents
+        run: |
+          set -o pipefail
+          APK=$(find coreoffice/app/android/app/build/outputs/apk -name "*.apk" | head -1)
+          echo "APK: $APK"
+          ls -lh "$APK"
+          unzip -l "$APK" | grep -E "classes.*\.dex|lib/arm64-v8a/|assets/sample.odt|assets/engine/program/"
+          for lib in libcoreoffice_native.so liblo-native-code.so libc++_shared.so; do
+            unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" || { echo "MISSING $lib"; exit 1; }
+          done
+          mkdir -p apk-check && cd apk-check && unzip -q "../$APK" "lib/arm64-v8a/libcoreoffice_native.so"
+          file lib/arm64-v8a/libcoreoffice_native.so
+          file lib/arm64-v8a/libcoreoffice_native.so | grep -q "ARM aarch64" || { echo "bridge not aarch64"; exit 1; }
+          cp "../$APK" "$RUNNER_TEMP/coreoffice-m2-debug.apk"
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: coreoffice-m2-debug-apk
+          path: ${{ runner.temp }}/coreoffice-m2-debug.apk
+          retention-days: 14
