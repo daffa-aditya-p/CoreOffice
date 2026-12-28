@@ -1,0 +1,13 @@
+[package]
+name = "coreoffice-lok"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "Safe Rust wrapper over the LibreOfficeKit C ABI (prefix structs, nSize-checked)"
+
+[lib]
+name = "coreoffice_lok"
+crate-type = ["rlib", "cdylib"]
+
+[profile.release]
+panic = "abort"
