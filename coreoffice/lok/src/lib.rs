@@ -19,7 +19,15 @@ use std::fmt;
 use std::mem::offset_of;
 use std::ptr::NonNull;
 
+pub mod callback;
 pub mod tile;
+
+pub use callback::{
+    CallbackSnapshot, CallbackState, Invalidation, LibreOfficeKitCallback,
+    LOK_CALLBACK_CURSOR_VISIBLE, LOK_CALLBACK_DOCUMENT_SIZE_CHANGED,
+    LOK_CALLBACK_INVALIDATE_TILES, LOK_CALLBACK_INVALIDATE_VISIBLE_CURSOR,
+    LOK_CALLBACK_STATE_CHANGED,
+};
 
 // ---------------------------------------------------------------- FFI types
 
@@ -34,6 +42,14 @@ type DocumentLoad =
 type GetError = unsafe extern "C" fn(*mut LibreOfficeKit) -> *mut c_char;
 type FreeError = unsafe extern "C" fn(*mut c_char);
 type GetVersionInfo = unsafe extern "C" fn(*mut LibreOfficeKit) -> *mut c_char;
+/// `void (*registerCallback)(LibreOfficeKit*, LibreOfficeKitCallback,
+/// void*)` — LibreOfficeKit.h at 65046a9. Declared for layout; the
+/// office callback is not registered by this crate (see callback.rs).
+type OfficeRegisterCallback = unsafe extern "C" fn(
+    *mut LibreOfficeKit,
+    Option<LibreOfficeKitCallback>,
+    *mut c_void,
+);
 
 #[repr(C)]
 pub struct LibreOfficeKitClass {
@@ -43,7 +59,7 @@ pub struct LibreOfficeKitClass {
     pub get_error: Option<GetError>,
     pub document_load_with_options: *const c_void,
     pub free_error: Option<FreeError>,
-    pub register_callback: *const c_void,
+    pub register_callback: Option<OfficeRegisterCallback>,
     pub get_filter_types: *const c_void,
     pub set_optional_features: *const c_void,
     pub set_document_password: *const c_void,
@@ -90,6 +106,14 @@ type PostMouseEvent = unsafe extern "C" fn(
 );
 type PostUnoCommand =
     unsafe extern "C" fn(*mut LibreOfficeKitDocument, *const c_char, *const c_char, bool);
+/// `void (*registerCallback)(LibreOfficeKitDocument*,
+/// LibreOfficeKitCallback, void*)` — LibreOfficeKit.h at 65046a9.
+/// Registering a null callback unregisters.
+type DocRegisterCallback = unsafe extern "C" fn(
+    *mut LibreOfficeKitDocument,
+    Option<LibreOfficeKitCallback>,
+    *mut c_void,
+);
 
 #[repr(C)]
 pub struct LibreOfficeKitDocumentClass {
@@ -108,7 +132,7 @@ pub struct LibreOfficeKitDocumentClass {
     pub get_tile_mode: *const c_void,
     pub get_document_size: Option<GetDocumentSize>,
     pub initialize_for_rendering: Option<InitializeForRendering>,
-    pub register_callback: *const c_void,
+    pub register_callback: Option<DocRegisterCallback>,
     pub post_key_event: Option<PostKeyEvent>,
     pub post_mouse_event: Option<PostMouseEvent>,
     pub post_uno_command: Option<PostUnoCommand>,
@@ -234,7 +258,7 @@ impl Office {
         // SAFETY: member present; url is NUL-terminated for the call.
         let doc = unsafe { f(self.raw.as_ptr(), url.as_ptr()) };
         match NonNull::new(doc) {
-            Some(raw) => Ok(Document { raw }),
+            Some(raw) => Ok(Document { raw, callback: None }),
             None => Err(LokError::LoadFailed(
                 self.last_error().unwrap_or_else(|| "no error text".into()),
             )),
@@ -259,6 +283,10 @@ impl Drop for Office {
 
 pub struct Document {
     raw: NonNull<LibreOfficeKitDocument>,
+    /// Clone of the registered callback state, kept alive for exactly
+    /// as long as the engine holds its `pData` pointer. Dropped only
+    /// after unregistering (explicitly, or in `Drop` before destroy).
+    callback: Option<CallbackState>,
 }
 
 impl Document {
@@ -295,6 +323,54 @@ impl Document {
         // SAFETY: member present; args NUL-terminated for the call.
         unsafe { f(self.raw.as_ptr(), args.as_ptr()) };
         Ok(())
+    }
+
+    /// Register `state` for document callbacks (tile invalidation,
+    /// cursor, state changes). The engine may call back from its own
+    /// thread at any time until unregistered; the trampoline only
+    /// bumps atomics and `try_lock`-copies payloads, so it never
+    /// blocks the engine. Poll `state.repaint_seq()` / `snapshot()`
+    /// from any thread. Re-registering replaces the previous state
+    /// (engine is pointed at the new one before the old clone drops).
+    /// Register before `initialize_for_rendering` to not miss the
+    /// invalidations initialization emits.
+    pub fn register_callback(&mut self, state: CallbackState) -> Result<(), LokError> {
+        let f = self.member(
+            "registerCallback",
+            offset_of!(LibreOfficeKitDocumentClass, register_callback),
+            self.class().register_callback,
+        )?;
+        // SAFETY: member present per nSize check; trampoline + data
+        // pointer pair per callback.rs contract, and self keeps a
+        // clone of state alive while registered.
+        unsafe {
+            f(
+                self.raw.as_ptr(),
+                Some(callback::callback_trampoline),
+                state.data_ptr(),
+            )
+        };
+        self.callback = Some(state);
+        Ok(())
+    }
+
+    /// Unregister the callback (null function + null data), if any.
+    /// No-op when nothing is registered or the engine is too old to
+    /// have the member. After this returns the engine must not call
+    /// back; the stored state clone is then dropped.
+    pub fn unregister_callback(&mut self) {
+        if self.callback.is_none() {
+            return;
+        }
+        if let Ok(f) = self.member(
+            "registerCallback",
+            offset_of!(LibreOfficeKitDocumentClass, register_callback),
+            self.class().register_callback,
+        ) {
+            // SAFETY: member present; null callback unregisters.
+            unsafe { f(self.raw.as_ptr(), None, std::ptr::null_mut()) };
+        }
+        self.callback = None;
     }
 
     /// Document size in twips (1440 per inch), per LOK convention.
@@ -420,6 +496,9 @@ impl Document {
 
 impl Drop for Document {
     fn drop(&mut self) {
+        // Unregister first, while the state clone is still alive, so
+        // the engine never holds a pData pointer to freed state.
+        self.unregister_callback();
         if let Ok(f) = self.member(
             "destroy",
             offset_of!(LibreOfficeKitDocumentClass, destroy),
@@ -438,6 +517,14 @@ mod tests {
 
     static EVENTS: AtomicUsize = AtomicUsize::new(0);
     static LAST_UNO: AtomicI32 = AtomicI32::new(0);
+    // Last registerCallback the fake engine received, as raw addresses
+    // (0 = null). Callback tests serialize on CALLBACK_TEST_LOCK
+    // because the fake engine's registration slot is process-global,
+    // like the real engine's per-document slot would not be.
+    static REGISTERED_FN: AtomicUsize = AtomicUsize::new(0);
+    static REGISTERED_DATA: AtomicUsize = AtomicUsize::new(0);
+    static REGISTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static CALLBACK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn note(bit: usize) {
         EVENTS.fetch_or(bit, Ordering::SeqCst);
@@ -517,6 +604,40 @@ mod tests {
         note(1 << 6);
     }
 
+    unsafe extern "C" fn fake_register_callback(
+        _: *mut LibreOfficeKitDocument,
+        callback: Option<LibreOfficeKitCallback>,
+        data: *mut c_void,
+    ) {
+        REGISTER_CALLS.fetch_add(1, Ordering::SeqCst);
+        REGISTERED_FN.store(
+            callback.map(|f| f as usize).unwrap_or(0),
+            Ordering::SeqCst,
+        );
+        REGISTERED_DATA.store(data as usize, Ordering::SeqCst);
+    }
+
+    /// Invoke the registered callback the way the engine would.
+    fn engine_callback(kind: c_int, payload: Option<&str>) {
+        let f = REGISTERED_FN.load(Ordering::SeqCst);
+        assert_ne!(f, 0, "engine callback with nothing registered");
+        // SAFETY: f is the trampoline the wrapper registered; data is
+        // the pData it registered alongside, still live in the test.
+        let callback: LibreOfficeKitCallback = unsafe { std::mem::transmute(f) };
+        let data = REGISTERED_DATA.load(Ordering::SeqCst) as *mut c_void;
+        match payload {
+            Some(p) => {
+                let c = CString::new(p).unwrap();
+                // SAFETY: c is NUL-terminated for the call.
+                unsafe { callback(kind, c.as_ptr(), data) };
+            }
+            None => {
+                // SAFETY: null payload is part of the contract.
+                unsafe { callback(kind, std::ptr::null(), data) };
+            }
+        }
+    }
+
     fn fake_doc_class(n_size: usize) -> Box<LibreOfficeKitDocumentClass> {
         Box::new(LibreOfficeKitDocumentClass {
             n_size,
@@ -533,7 +654,7 @@ mod tests {
             get_tile_mode: std::ptr::null(),
             get_document_size: Some(fake_size),
             initialize_for_rendering: Some(fake_init),
-            register_callback: std::ptr::null(),
+            register_callback: Some(fake_register_callback),
             post_key_event: Some(fake_key),
             post_mouse_event: Some(fake_mouse),
             post_uno_command: Some(fake_uno),
@@ -576,7 +697,7 @@ mod tests {
             get_error: Some(fake_error),
             document_load_with_options: std::ptr::null(),
             free_error: Some(fake_free),
-            register_callback: std::ptr::null(),
+            register_callback: None,
             get_filter_types: std::ptr::null(),
             set_optional_features: std::ptr::null(),
             set_document_password: std::ptr::null(),
@@ -626,7 +747,7 @@ mod tests {
             offset_of!(LibreOfficeKitDocumentClass, post_uno_command),
         ));
         let raw = Box::into_raw(Box::new(LibreOfficeKitDocument { p_class: class }));
-        let doc = Document { raw: NonNull::new(raw).unwrap() };
+        let doc = Document { raw: NonNull::new(raw).unwrap(), callback: None };
         assert_eq!(
             doc.post_uno_command(".uno:Bold", ""),
             Err(LokError::MissingMember("postUnoCommand"))
@@ -647,14 +768,104 @@ mod tests {
     }
 
     #[test]
+    fn callback_registration_invalidation_and_unregister_on_drop() {
+        let _serial = CALLBACK_TEST_LOCK.lock().unwrap();
+        REGISTER_CALLS.store(0, Ordering::SeqCst);
+        let office = fake_office();
+        let mut doc = office.load("file:///tmp/a.odt").unwrap();
+        let state = CallbackState::new();
+        doc.register_callback(state.clone()).unwrap();
+
+        // Engine received a non-null function and non-null data.
+        assert_eq!(REGISTER_CALLS.load(Ordering::SeqCst), 1);
+        assert_ne!(REGISTERED_FN.load(Ordering::SeqCst), 0);
+        assert_ne!(REGISTERED_DATA.load(Ordering::SeqCst), 0);
+        assert_eq!(state.repaint_seq(), 0);
+
+        // Engine invalidates a rectangle, then everything, then
+        // reports cursor + state; polling state sees all of it.
+        engine_callback(LOK_CALLBACK_INVALIDATE_TILES, Some("100, 200, 300, 400"));
+        let snap = state.snapshot();
+        assert_eq!(snap.tiles_seq, 1);
+        assert_eq!(snap.repaint_seq, 1);
+        assert_eq!(
+            snap.last_invalidation,
+            Some(Invalidation::Rect { x: 100, y: 200, w: 300, h: 400 })
+        );
+        engine_callback(LOK_CALLBACK_INVALIDATE_TILES, Some("EMPTY"));
+        engine_callback(LOK_CALLBACK_INVALIDATE_VISIBLE_CURSOR, None);
+        engine_callback(LOK_CALLBACK_STATE_CHANGED, Some(".uno:Bold=true"));
+        let snap = state.snapshot();
+        assert_eq!(snap.tiles_seq, 2);
+        assert_eq!(snap.cursor_seq, 1);
+        assert_eq!(snap.repaint_seq, 3);
+        assert_eq!(snap.last_invalidation, Some(Invalidation::All));
+        assert_eq!(snap.last_state_changed.as_deref(), Some(".uno:Bold=true"));
+
+        // Drop unregisters (null fn + null data) before destroy.
+        drop(doc);
+        assert_eq!(REGISTER_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(REGISTERED_FN.load(Ordering::SeqCst), 0);
+        assert_eq!(REGISTERED_DATA.load(Ordering::SeqCst), 0);
+        // The poller's clone stays readable after the document is gone.
+        assert_eq!(state.repaint_seq(), 3);
+    }
+
+    #[test]
+    fn callback_null_and_garbage_payloads_repaint_all() {
+        let _serial = CALLBACK_TEST_LOCK.lock().unwrap();
+        let office = fake_office();
+        let mut doc = office.load("file:///tmp/a.odt").unwrap();
+        let state = CallbackState::new();
+        doc.register_callback(state.clone()).unwrap();
+        engine_callback(LOK_CALLBACK_INVALIDATE_TILES, None);
+        engine_callback(LOK_CALLBACK_INVALIDATE_TILES, Some("not a rect"));
+        engine_callback(9999, None); // unknown kind: counted, no repaint
+        let snap = state.snapshot();
+        assert_eq!(snap.tiles_seq, 2);
+        assert_eq!(snap.repaint_seq, 2);
+        assert_eq!(snap.total, 3);
+        assert_eq!(snap.last_invalidation, Some(Invalidation::All));
+
+        // Explicit unregister, then drop must not unregister twice.
+        let calls = REGISTER_CALLS.load(Ordering::SeqCst);
+        doc.unregister_callback();
+        assert_eq!(REGISTERED_FN.load(Ordering::SeqCst), 0);
+        drop(doc);
+        assert_eq!(REGISTER_CALLS.load(Ordering::SeqCst), calls + 1);
+    }
+
+    #[test]
+    fn small_n_size_rejects_register_callback() {
+        // Engine old enough that registerCallback is past its nSize:
+        // registration is an error value, not a wild call, and
+        // unregister/drop stay no-ops.
+        let class = Box::leak(fake_doc_class(
+            offset_of!(LibreOfficeKitDocumentClass, register_callback),
+        ));
+        let raw = Box::into_raw(Box::new(LibreOfficeKitDocument { p_class: class }));
+        let mut doc = Document { raw: NonNull::new(raw).unwrap(), callback: None };
+        assert_eq!(
+            doc.register_callback(CallbackState::new()),
+            Err(LokError::MissingMember("registerCallback"))
+        );
+        doc.unregister_callback();
+    }
+
+    #[test]
     fn offsets_match_header_order() {
         // Pointer-sized slots after n_size, in header order.
         let p = std::mem::size_of::<usize>();
         assert_eq!(offset_of!(LibreOfficeKitClass, destroy), p);
         assert_eq!(offset_of!(LibreOfficeKitClass, document_load), 2 * p);
+        assert_eq!(offset_of!(LibreOfficeKitClass, register_callback), 6 * p);
         assert_eq!(offset_of!(LibreOfficeKitClass, get_version_info), 10 * p);
         assert_eq!(offset_of!(LibreOfficeKitDocumentClass, save_as), 2 * p);
         assert_eq!(offset_of!(LibreOfficeKitDocumentClass, paint_tile), 10 * p);
+        assert_eq!(
+            offset_of!(LibreOfficeKitDocumentClass, register_callback),
+            14 * p
+        );
         assert_eq!(offset_of!(LibreOfficeKitDocumentClass, post_uno_command), 17 * p);
     }
 }
