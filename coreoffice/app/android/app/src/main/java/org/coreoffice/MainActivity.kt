@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
@@ -35,6 +37,27 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var page: PageView
+
+    // Invalidation polling: the engine bumps a native sequence number
+    // from its callback thread; we check it on the UI thread and
+    // repaint when it moves. 100 ms bounds the added latency for
+    // engine-initiated changes (layout, cursor blink, async edits);
+    // input we send ourselves still repaints immediately as before.
+    @Volatile private var lastRepaintSeq: Long = -1
+    private val pollHandler = Handler(Looper.getMainLooper())
+    private val pollInvalidation = object : Runnable {
+        override fun run() {
+            val d = doc
+            if (d >= 0) {
+                val seq = CoreOfficeNative.nativeRepaintSeq(d)
+                if (seq >= 0 && seq != lastRepaintSeq) {
+                    lastRepaintSeq = seq
+                    page.requestTile()
+                }
+            }
+            pollHandler.postDelayed(this, POLL_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,6 +113,7 @@ class MainActivity : Activity() {
             }
             doc = CoreOfficeNative.nativeOpenDocument(sample.absolutePath)
             check(doc >= 0) { CoreOfficeNative.nativeLastError() }
+            lastRepaintSeq = CoreOfficeNative.nativeRepaintSeq(doc)
             docWTwips = CoreOfficeNative.nativeDocWidth(doc)
             docHTwips = CoreOfficeNative.nativeDocHeight(doc)
             Log.i(TAG, "opened doc=$doc size=${docWTwips}x$docHTwips twips")
@@ -119,7 +143,19 @@ class MainActivity : Activity() {
         return dest
     }
 
+    override fun onResume() {
+        super.onResume()
+        pollHandler.removeCallbacks(pollInvalidation)
+        pollHandler.post(pollInvalidation)
+    }
+
+    override fun onPause() {
+        pollHandler.removeCallbacks(pollInvalidation)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        pollHandler.removeCallbacks(pollInvalidation)
         worker.execute {
             if (doc >= 0) CoreOfficeNative.nativeCloseDocument(doc)
             doc = -1
@@ -147,31 +183,65 @@ class MainActivity : Activity() {
         private fun twipsPerPx(): Double =
             if (width > 0 && docWTwips > 0) docWTwips.toDouble() / width else 15.0
 
+        // Coalesce repaints: at most one paint in flight; requests
+        // that arrive during a paint collapse into one follow-up.
+        // Both flags are guarded by paintLock so a request landing
+        // exactly as a paint finishes cannot be lost.
+        private val paintLock = Any()
+        private var paintInFlight = false
+        private var tilePending = false
+
         fun requestTile() {
+            if (width <= 0 || height <= 0 || doc < 0) return
+            synchronized(paintLock) {
+                if (paintInFlight) {
+                    tilePending = true
+                    return
+                }
+                paintInFlight = true
+            }
+            paintTileAsync()
+        }
+
+        /** Caller must hold the paintInFlight slot. */
+        private fun paintTileAsync() {
             val w = width; val h = height
-            if (w <= 0 || h <= 0 || doc < 0) return
             val tpp = twipsPerPx()
             worker.execute {
-                val bytes = CoreOfficeNative.nativePaintTile(
-                    doc, w, h, scrollXTwips, scrollYTwips,
-                    (w * tpp).toInt(), (h * tpp).toInt()
-                ) ?: run {
-                    Log.e(TAG, "paintTile: ${CoreOfficeNative.nativeLastError()}")
-                    return@execute
+                try {
+                    val bytes = CoreOfficeNative.nativePaintTile(
+                        doc, w, h, scrollXTwips, scrollYTwips,
+                        (w * tpp).toInt(), (h * tpp).toInt()
+                    )
+                    if (bytes == null) {
+                        Log.e(TAG, "paintTile: ${CoreOfficeNative.nativeLastError()}")
+                    } else {
+                        // LOK paints BGRA; Android ARGB_8888 buffer is
+                        // RGBA in memory on little-endian, so swap R/B.
+                        val rgba = ByteArray(bytes.size)
+                        var i = 0
+                        while (i < bytes.size) {
+                            rgba[i] = bytes[i + 2]; rgba[i + 1] = bytes[i + 1]
+                            rgba[i + 2] = bytes[i]; rgba[i + 3] = bytes[i + 3]
+                            i += 4
+                        }
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+                        bitmap = bmp
+                        postInvalidate()
+                    }
+                } finally {
+                    val again = synchronized(paintLock) {
+                        if (tilePending) {
+                            tilePending = false
+                            true // keep the slot, paint once more
+                        } else {
+                            paintInFlight = false
+                            false
+                        }
+                    }
+                    if (again) paintTileAsync()
                 }
-                // LOK paints BGRA; Android ARGB_8888 buffer is RGBA in
-                // memory on little-endian, so swap R and B per pixel.
-                val rgba = ByteArray(bytes.size)
-                var i = 0
-                while (i < bytes.size) {
-                    rgba[i] = bytes[i + 2]; rgba[i + 1] = bytes[i + 1]
-                    rgba[i + 2] = bytes[i]; rgba[i + 3] = bytes[i + 3]
-                    i += 4
-                }
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-                bitmap = bmp
-                postInvalidate()
             }
         }
 
@@ -243,10 +313,9 @@ class MainActivity : Activity() {
                 override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
                     worker.execute {
                         if (doc >= 0) {
-                            // LOK key code for Backspace in LibreOfficeKitEnums.
                             repeat(beforeLength) {
-                                CoreOfficeNative.nativePostKeyEvent(doc, 0, 0, 1283)
-                                CoreOfficeNative.nativePostKeyEvent(doc, 1, 0, 1283)
+                                CoreOfficeNative.nativePostKeyEvent(doc, 0, 0, KEY_BACKSPACE)
+                                CoreOfficeNative.nativePostKeyEvent(doc, 1, 0, KEY_BACKSPACE)
                             }
                         }
                         page.requestTile()
@@ -259,6 +328,11 @@ class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "CoreOffice"
+        private const val POLL_MS = 100L
+        // com.sun.star.awt.Key.BACKSPACE, verified at 65046a9:
+        // offapi/com/sun/star/awt/Key.idl line 252 (RETURN=1280,
+        // DELETE=1286). This is the keyCode postKeyEvent expects.
+        private const val KEY_BACKSPACE = 1283
         // Keep min/max imports honest if layout math grows.
         @Suppress("unused") private fun clamp(v: Int, lo: Int, hi: Int) = min(hi, max(lo, v))
     }
