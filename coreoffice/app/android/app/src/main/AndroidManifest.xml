@@ -3,7 +3,7 @@
     <application
         android:label="CoreOffice"
         android:allowBackup="false"
-        android:extractNativeLibs="true">
+       >
         <activity
             android:name=".MainActivity"
             android:exported="true"
