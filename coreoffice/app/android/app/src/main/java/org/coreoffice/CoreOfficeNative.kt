@@ -38,6 +38,18 @@ object CoreOfficeNative {
     ): Int
 
     external fun nativePostUnoCommand(doc: Long, command: String, args: String?): Int
+
+    /**
+     * Engine callback repaint sequence for [doc], -1 if unknown/closed.
+     * Bumped by INVALIDATE_TILES / cursor / document-size callbacks.
+     * Unlike the other calls this is one atomic read in native code —
+     * it does not round-trip the LOK thread — so polling it from the
+     * UI thread every ~100 ms is safe and cheap.
+     */
+    external fun nativeRepaintSeq(doc: Long): Long
+
+    /** Last STATE_CHANGED payload, e.g. ".uno:Bold=true", or null. */
+    external fun nativeLastStateChanged(doc: Long): String?
     external fun nativeSaveAs(doc: Long, path: String, format: String?): Int
     external fun nativeCloseDocument(doc: Long): Int
     external fun nativeDestroy()
