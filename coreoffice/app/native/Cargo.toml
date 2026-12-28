@@ -1,0 +1,19 @@
+[package]
+name = "coreoffice-native"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "JNI bridge: Kotlin UI -> dedicated LOK thread -> coreoffice-lok -> LibreOfficeKit"
+
+[lib]
+name = "coreoffice_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+coreoffice-lok = { path = "../../lok" }
+
+# No external crates on purpose: JNI is a stable C ABI, dlopen/dlsym come
+# from libdl, and zero dependencies keeps the Android cross-build trivial
+# and auditable. panic=abort so no unwind ever crosses the JNI boundary.
+[profile.release]
+panic = "abort"
