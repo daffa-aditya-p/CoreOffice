@@ -30,7 +30,7 @@ android {
         jniLibs {
             // Engine .so is huge; keep it uncompressed and page-aligned
             // so it can be mapped directly from the APK.
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
     }
 }
