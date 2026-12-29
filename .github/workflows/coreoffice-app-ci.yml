@@ -10,7 +10,9 @@ name: coreoffice-app-ci
       - ".github/workflows/coreoffice-app-ci.yml"
 
 permissions:
-  contents: read
+  # write is only for publishing the verified APK as a prerelease
+  # below, so it can be downloaded without opening the Actions run.
+  contents: write
   actions: read
 
 env:
@@ -140,3 +142,35 @@ jobs:
           name: coreoffice-m2-debug-apk
           path: ${{ runner.temp }}/coreoffice-m2-debug.apk
           retention-days: 14
+
+      # Every green build also lands as a downloadable prerelease,
+      # one tag per run, so testing on a phone never needs the
+      # Actions artifact page. Notes stay honest about limits.
+      - name: Publish APK as prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK="$RUNNER_TEMP/coreoffice-m2-debug.apk"
+          TAG="m2-build-${GITHUB_RUN_NUMBER}"
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Automated CoreOffice M2 debug build from run ${GITHUB_RUN_ID} (commit ${GITHUB_SHA}).
+
+          - arm64-v8a only, debug APK, not signed for release
+          - Engine: LibreOfficeKit via the Rust bridge; sample.odt opens by default
+          - Not yet proven on a physical device unless stated otherwise
+          - sha256: ${SHA}
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # Re-run of the same workflow run: replace the asset.
+            gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "CoreOffice M2 build ${GITHUB_RUN_NUMBER}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              --prerelease
+          fi
+          echo "Download: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_STEP_SUMMARY"
