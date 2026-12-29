@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
@@ -173,15 +174,54 @@ class MainActivity : Activity() {
         private var lastTouchY = 0f
         private var downX = 0f
         private var downY = 0f
+        // Pinch zoom: 1.0 fits document width to the view. Math mirrors
+        // coreoffice-lok tile::viewport (host-tested there): focal point
+        // stays fixed, zoom clamps 0.5..4.0, scroll clamps to document.
+        private var zoom = 1.0
+        private var scaling = false
+        private var suppressNextUp = false
+        private val scaleDetector = ScaleGestureDetector(context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    scaling = true
+                    suppressNextUp = true
+                    return true
+                }
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val oldTpp = twipsPerPx()
+                    zoom = (zoom * detector.scaleFactor).coerceIn(MIN_ZOOM, MAX_ZOOM)
+                    val newTpp = twipsPerPx()
+                    scrollXTwips = zoomAt(scrollXTwips, detector.focusX, oldTpp, newTpp)
+                    scrollYTwips = zoomAt(scrollYTwips, detector.focusY, oldTpp, newTpp)
+                    clampScroll()
+                    requestTile()
+                    return true
+                }
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    scaling = false
+                    requestTile()
+                }
+            })
+
+        private fun zoomAt(scroll: Int, focalPx: Float, oldTpp: Double, newTpp: Double): Int =
+            Math.round(scroll + focalPx * oldTpp - focalPx * newTpp).toInt()
+
+        private fun clampScroll() {
+            val tpp = twipsPerPx()
+            scrollXTwips = scrollXTwips.coerceIn(0,
+                max(0L, docWTwips - (width * tpp).toLong()).toInt())
+            scrollYTwips = scrollYTwips.coerceIn(0,
+                max(0L, docHTwips - (height * tpp).toLong()).toInt())
+        }
 
         init {
             isFocusable = true
             isFocusableInTouchMode = true
         }
 
-        /** Twips per pixel at current zoom: fit page width to view width. */
+        /** Twips per pixel: fit page width to view width, divided by zoom. */
         private fun twipsPerPx(): Double =
-            if (width > 0 && docWTwips > 0) docWTwips.toDouble() / width else 15.0
+            if (width > 0 && docWTwips > 0) docWTwips.toDouble() / width / zoom else 15.0
 
         // Coalesce repaints: at most one paint in flight; requests
         // that arrive during a paint collapse into one follow-up.
@@ -256,6 +296,8 @@ class MainActivity : Activity() {
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            if (scaling) return true
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.x; downY = event.y
@@ -263,11 +305,13 @@ class MainActivity : Activity() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val tpp = twipsPerPx()
-                    scrollXTwips = max(0, scrollXTwips - ((event.x - lastTouchX) * tpp).toInt())
-                    scrollYTwips = max(0, scrollYTwips - ((event.y - lastTouchY) * tpp).toInt())
+                    scrollXTwips -= ((event.x - lastTouchX) * tpp).toInt()
+                    scrollYTwips -= ((event.y - lastTouchY) * tpp).toInt()
+                    clampScroll()
                     lastTouchX = event.x; lastTouchY = event.y
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (suppressNextUp) { suppressNextUp = false; requestTile(); return true }
                     val moved = kotlin.math.abs(event.x - downX) + kotlin.math.abs(event.y - downY)
                     if (moved < 24f) {
                         // Tap: place cursor, show soft keyboard.
@@ -329,6 +373,8 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "CoreOffice"
         private const val POLL_MS = 100L
+        private const val MIN_ZOOM = 0.5
+        private const val MAX_ZOOM = 4.0
         // com.sun.star.awt.Key.BACKSPACE, verified at 65046a9:
         // offapi/com/sun/star/awt/Key.idl line 252 (RETURN=1280,
         // DELETE=1286). This is the keyCode postKeyEvent expects.
