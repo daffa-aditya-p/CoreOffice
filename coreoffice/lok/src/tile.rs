@@ -127,3 +127,78 @@ mod tests {
             .is_empty());
     }
 }
+
+/// Viewport zoom math, mirrored by the Kotlin PageView. Zoom 1.0 fits
+/// the document width to the view width; pinch multiplies zoom and
+/// keeps the document point under the focal pixel fixed on screen.
+pub mod viewport {
+    pub const MIN_ZOOM: f64 = 0.5;
+    pub const MAX_ZOOM: f64 = 4.0;
+
+    pub fn clamp_zoom(zoom: f64) -> f64 {
+        if zoom.is_finite() {
+            zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+        } else {
+            1.0
+        }
+    }
+
+    /// Twips per screen pixel at `zoom` (fit-width at zoom 1.0).
+    pub fn twips_per_px(doc_w_twips: i64, view_w_px: i32, zoom: f64) -> f64 {
+        if doc_w_twips > 0 && view_w_px > 0 {
+            doc_w_twips as f64 / view_w_px as f64 / clamp_zoom(zoom)
+        } else {
+            15.0
+        }
+    }
+
+    /// New scroll (twips) after zooming so the document point under
+    /// `focal_px` stays under it: scroll' = focal_doc - focal_px*tpp'.
+    pub fn zoom_at(scroll_twips: i32, focal_px: f32, old_tpp: f64, new_tpp: f64) -> i32 {
+        let focal_doc = scroll_twips as f64 + focal_px as f64 * old_tpp;
+        (focal_doc - focal_px as f64 * new_tpp).round() as i32
+    }
+
+    /// Keep the viewport inside the document; a viewport larger than
+    /// the document pins scroll to 0 on that axis.
+    pub fn clamp_scroll(scroll_twips: i32, doc_twips: i64, view_twips: i32) -> i32 {
+        let max = (doc_twips - view_twips as i64).max(0);
+        (scroll_twips as i64).clamp(0, max) as i32
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn zoom_clamps_and_scales_tpp() {
+            assert_eq!(clamp_zoom(0.1), MIN_ZOOM);
+            assert_eq!(clamp_zoom(99.0), MAX_ZOOM);
+            assert_eq!(clamp_zoom(f64::NAN), 1.0);
+            // A4-ish width 11906 twips on a 1000px view: fit, then 2x.
+            assert!((twips_per_px(11906, 1000, 1.0) - 11.906).abs() < 1e-9);
+            assert!((twips_per_px(11906, 1000, 2.0) - 5.953).abs() < 1e-9);
+            assert_eq!(twips_per_px(0, 1000, 1.0), 15.0);
+        }
+
+        #[test]
+        fn focal_point_stays_put() {
+            // Scroll 2000, focal at px 300, zoom in halving tpp 10 -> 5.
+            // Focal doc point 5000 must stay at px 300: 5000-1500=3500.
+            assert_eq!(zoom_at(2000, 300.0, 10.0, 5.0), 3500);
+            // Zoom back out returns to the original scroll.
+            assert_eq!(zoom_at(3500, 300.0, 5.0, 10.0), 2000);
+            // Focal at origin: scroll unchanged.
+            assert_eq!(zoom_at(2000, 0.0, 10.0, 5.0), 2000);
+        }
+
+        #[test]
+        fn scroll_clamps_to_document() {
+            assert_eq!(clamp_scroll(-50, 11906, 6000), 0);
+            assert_eq!(clamp_scroll(99_999, 11906, 6000), 5906);
+            assert_eq!(clamp_scroll(3000, 11906, 6000), 3000);
+            // Viewport wider than document pins to 0.
+            assert_eq!(clamp_scroll(3000, 5000, 6000), 0);
+        }
+    }
+}
